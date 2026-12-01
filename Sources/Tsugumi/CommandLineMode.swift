@@ -3,7 +3,7 @@ import Foundation
 /// メニューバーを出さずに、取り込みや録音を1回だけ実行する。動作確認用。
 ///
 ///     Tsugumi transcribe <音声ファイル> <出力フォルダ>
-///     Tsugumi record <秒数> <出力フォルダ>
+///     Tsugumi record <秒数> <出力フォルダ> [<一時停止する秒>:<止めておく秒>] … 秒数は止めていた間を含まない
 ///     Tsugumi resume <出力フォルダ>   … 途中で終わった録音を拾って文字起こしする
 ///     Tsugumi selftest <出力フォルダ> … 合成した音で、変換と時間合わせを確かめる
 ///     Tsugumi fetch-model <保存フォルダ> … モデルのダウンロードを試す（約3GB）
@@ -25,9 +25,11 @@ enum CommandLineMode {
                 if arguments[0] == "fetch-model", arguments.count == 2 {
                     exit(await fetchModel(into: URL(fileURLWithPath: arguments[1])) ? 0 : 1)
                 }
-                guard arguments.count == (arguments[0] == "resume" ? 2 : 3), let folder = arguments.last else {
-                    throw TsugumiError.message("使い方: Tsugumi transcribe <ファイル> <出力フォルダ> / record <秒数> <出力フォルダ> / resume <出力フォルダ>")
+                let counts: Set<Int> = arguments[0] == "resume" ? [2] : arguments[0] == "record" ? [3, 4] : [3]
+                guard counts.contains(arguments.count) else {
+                    throw TsugumiError.message("使い方: Tsugumi transcribe <ファイル> <出力フォルダ> / record <秒数> <出力フォルダ> [<一時停止する秒>:<止めておく秒>] / resume <出力フォルダ>")
                 }
+                let folder = arguments[arguments[0] == "resume" ? 1 : 2]
                 let store = SessionStore(baseFolder: URL(fileURLWithPath: folder))
                 let sessions = try await sessions(for: arguments, store: store)
                 for session in sessions {
@@ -49,7 +51,10 @@ enum CommandLineMode {
             let source = URL(fileURLWithPath: arguments[1])
             return [try store.create(source: .imported, startedAt: Date(), originalFile: source)]
         case "record":
-            return [try await record(seconds: Double(arguments[1]) ?? 5, store: store)]
+            let pause = arguments.count > 3 ? arguments[3].split(separator: ":").compactMap { Double($0) } : []
+            return [try await record(
+                seconds: Double(arguments[1]) ?? 5, pause: pause.count == 2 ? (pause[0], pause[1]) : nil, store: store
+            )]
         default:
             return try store.sessions(with: [.recording, .recorded]).map { found in
                 var session = found
@@ -60,7 +65,7 @@ enum CommandLineMode {
         }
     }
 
-    private static func record(seconds: Double, store: SessionStore) async throws -> Session {
+    private static func record(seconds: Double, pause: (at: Double, length: Double)?, store: SessionStore) async throws -> Session {
         var session = try store.create(source: .recording, startedAt: Date())
         let recorder = Recorder()
         do {
@@ -69,7 +74,17 @@ enum CommandLineMode {
             try? FileManager.default.removeItem(at: session.folder)
             throw error
         }
-        try await Task.sleep(for: .seconds(seconds))
+        if let pause, pause.at < seconds {
+            try await Task.sleep(for: .seconds(pause.at))
+            let recorded = await recorder.pause()
+            print("一時停止（\(recorded)秒まで録音済み）")
+            try await Task.sleep(for: .seconds(pause.length))
+            try await recorder.resume()
+            print("再開")
+            try await Task.sleep(for: .seconds(seconds - pause.at))
+        } else {
+            try await Task.sleep(for: .seconds(seconds))
+        }
         if let error = await recorder.stop() { throw error }
         session.meta.status = .recorded
         try session.save()

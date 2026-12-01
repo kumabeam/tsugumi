@@ -73,6 +73,7 @@ private struct Sidebar: View {
                         item: item,
                         transcribingProgress: model.transcribingID == item.id ? model.progress : nil,
                         isPending: model.isPending(item),
+                        isPaused: model.recordingID == item.id && model.recordingClock?.isPaused == true,
                         isEditing: editingID == item.id,
                         rename: { model.rename(item, to: $0) },
                         endEditing: { editingID = nil }
@@ -159,6 +160,8 @@ private struct Row: View {
     let transcribingProgress: Int?
     /// 録音は終わっているが、文字起こしをまだ頼んでいない
     let isPending: Bool
+    /// このアプリの録音が一時停止中
+    let isPaused: Bool
     /// ダブルクリックされて、タイトルを打ち直している最中か
     let isEditing: Bool
     /// タイトルを打ち直したとき
@@ -211,7 +214,11 @@ private struct Row: View {
     private var status: some View {
         switch item.session.meta.status {
         case .recording:
-            Text("録音中").foregroundStyle(Theme.live)
+            if isPaused {
+                Text("一時停止中")
+            } else {
+                Text("録音中").foregroundStyle(Theme.live)
+            }
         case .recorded:
             if let transcribingProgress {
                 Text("文字起こし \(transcribingProgress)%")
@@ -261,7 +268,7 @@ private struct RecordBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            RecordButton(recording: model.recordingSince != nil, size: 44, action: model.actions.toggleRecording)
+            RecordButton(recording: model.recordingClock != nil, size: 44, action: model.actions.toggleRecording)
 
             LevelMeters(model: model.levels)
         }
@@ -300,7 +307,8 @@ private struct RecordBar: View {
 
     /// 開くたびに、その時つながっているマイクで作る
     private func microphoneItems() -> [PopUpItem] {
-        let recording = model.recordingSince != nil
+        // 一時停止中は選び直せる（外れたマイクの代わりを選んでから再開できるように）
+        let recording = model.recordingClock.map { !$0.isPaused } ?? false
         let available = Microphones.available()
         let selected = Microphones.selectedID.flatMap { id in available.first { $0.id == id }?.id }
         let systemName = Microphones.systemDefault()?.name
@@ -589,9 +597,10 @@ private struct Detail: View {
             // このアプリが録っている録音でなければ（別のプロセスの録音など）、手元の波形は別物なので出さない
             RecordingView(
                 waveform: model.waveform,
-                since: model.recordingSince,
+                clock: model.recordingClock,
                 startedAt: item.session.meta.startedAt,
-                stop: model.actions.toggleRecording
+                stop: model.actions.toggleRecording,
+                togglePause: model.actions.togglePause
             )
         case .recorded:
             VStack(spacing: 10) {
@@ -646,26 +655,35 @@ private struct Detail: View {
 /// ここまでの音の波形と経過時間。相手の音を上、自分の声を下に出す
 private struct RecordingView: View {
     @ObservedObject var waveform: WaveformModel
-    /// このアプリで録音中なら、その開始時刻
-    let since: Date?
+    /// このアプリで録音中なら、その経過時間
+    let clock: RecordingClock?
     let startedAt: Date
     let stop: () -> Void
+    let togglePause: () -> Void
+
+    private func elapsed(at date: Date) -> TimeInterval {
+        clock?.elapsed(at: date) ?? date.timeIntervalSince(startedAt)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             Spacer()
-            Waveform(peaks: since != nil ? waveform.peaks : [], since: since ?? startedAt)
+            Waveform(peaks: clock != nil ? waveform.peaks : [], elapsed: elapsed(at:))
                 .frame(height: 220)
             Spacer()
-            HStack {
+            HStack(spacing: 24) {
                 Spacer()
+                if let clock {
+                    PauseButton(paused: clock.isPaused, size: 56, action: togglePause)
+                }
                 RecordButton(recording: true, size: 56, action: stop)
                 Spacer()
             }
             .overlay(alignment: .trailing) {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(Format.clock(context.date.timeIntervalSince(since ?? startedAt)))
+                    Text(Format.clock(elapsed(at: context.date)))
                         .font(.system(size: 40, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundStyle(clock?.isPaused == true ? .secondary : .primary)
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -680,7 +698,8 @@ private struct RecordingView: View {
 /// 位置は録音開始からの実時間で決めるので、音量の更新（0.1 秒おき）とは別に画面のリフレッシュごとに滑らかに動く
 private struct Waveform: View {
     let peaks: [AudioLevels]
-    let since: Date
+    /// その時刻での録音の経過時間。一時停止中は進まない
+    let elapsed: (Date) -> TimeInterval
 
     private static let barWidth: CGFloat = 2
     private static let step: CGFloat = 3
@@ -690,7 +709,7 @@ private struct Waveform: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 60)) { timeline in
             Canvas { context, size in
-                let elapsed = timeline.date.timeIntervalSince(since)
+                let elapsed = elapsed(timeline.date)
                 let center = size.width / 2
                 let wave = CGRect(x: 0, y: 0, width: size.width, height: size.height - Self.rulerHeight)
                 let mid = wave.midY

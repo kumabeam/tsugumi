@@ -10,7 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private enum State {
         case idle
         case starting
-        case recording(Session, since: Date)
+        /// 一時停止中もこの状態（clock.isPaused）。ファイルは開いたまま
+        case recording(Session, clock: RecordingClock)
         case stopping
     }
 
@@ -63,6 +64,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var libraryKeyMonitor: Any?
     private static let screenCaptureAskedKey = "screenCaptureAsked"
     private var lastMeetingNotice = Date.distantPast
+    /// 一時停止と再開の切り替え。前の切り替えが終わってから次を行う（停止もこれを待つ）
+    private var switchTask: Task<Void, Never>?
+    /// 画面のロック・スリープ・ユーザーの切り替えで一時停止した。戻ってきたら知らせる
+    private var pausedBySystem = false
+    /// 再開を始めて、まだ録音中の表示に戻していない
+    private var resumeInFlight = false
+    /// 取り込みが勝手に止まった回数。再開の確認と止まった合図の前後関係を見る
+    private var interruptions = 0
+    /// 停止の処理。終了がこれを待つ
+    private var stopTask: Task<Void, Never>?
 
     // MARK: - 起動と終了
 
@@ -90,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         pipeline.onFinished = { [weak self] session, error in self?.transcriptionFinished(session, error: error) }
         pipeline.onPrepared = { [weak self] session in self?.syncFolderName(session) }
         notifier.onStartRequested = { [weak self] in self?.startRecording() }
+        notifier.onResumeRequested = { [weak self] in self?.resumeRecording() }
         notifier.onOpenSession = { [weak self] folder in self?.showLibrary(selecting: folder) }
         library.actions = .init(
             toggleRecording: { [weak self] in self?.toggleRecording() },
@@ -105,7 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self?.restartMonitor()
             },
             transcribe: { [weak self] session in self?.retry(session) },
-            toggleMute: { [weak self] in self?.toggleMute() }
+            toggleMute: { [weak self] in self?.toggleMute() },
+            togglePause: { [weak self] in self?.togglePause() }
         )
         installLibraryKeys()
         settings.changeBaseFolder = { [weak self] in self?.changeBaseFolder() }
@@ -126,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         micMonitor.onChange = { [weak self] started in self?.micActivityChanged(started) }
         micMonitor.start()
+        observeSystemPause()
 
         models.onChange = { [weak self] in self?.modelStateChanged() }
         models.onReady = { [weak self] in self?.pipeline.kick() }
@@ -369,8 +383,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let recorder {
             let levels = recorder.takeLevels()
             library.levels.set(levels)
-            if case .recording(_, let since) = state {
-                library.waveform.append(levels, elapsed: Date().timeIntervalSince(since))
+            if case .recording(_, let clock) = state, !clock.isPaused {
+                library.waveform.append(levels, elapsed: clock.elapsed())
             }
             if levels.hasSound {
                 lastSoundAt = Date()
@@ -457,11 +471,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // 文字起こしの途中なら止める。次回起動時に続きから再開する
         pipeline.cancelAll()
+        // 停止の最中なら、ファイルを閉じ終えてから終わる
+        if case .stopping = state, let stopTask {
+            Task {
+                await stopTask.value
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
         guard case .recording(var session, _) = state, let recorder else { return .terminateNow }
 
-        // 録音中に終了されたら、ファイルを閉じてから終わる
+        // 録音中・一時停止中に終了されたら、ファイルを閉じてから終わる
         state = .stopping
+        notifier.removePausedNotice()
+        let pending = switchTask
         Task {
+            await pending?.value
             await recorder.stop()
             if let onDisk = Session.load(folder: session.folder) { session.meta.title = onDisk.meta.title }
             session.meta.status = .recorded
@@ -557,20 +582,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 try session.save()
                 let recorder = Recorder()
                 recorder.isMuted = isMuted
-                recorder.onInterrupted = { [weak self] _ in self?.recordingInterrupted() }
+                recorder.onInterrupted = { [weak self] _, recorded in self?.recordingInterrupted(recorded: recorded) }
                 recorder.onWriteError = { [weak self] error in
                     // 止めてから知るのでは遅い（マイクを替えれば残りは録れる）
                     self?.notifier.notify(title: "録音の一部を書き込めませんでした", body: error.localizedDescription)
                 }
                 do {
                     try await recorder.start(folder: session.folder, microphoneID: Microphones.selected()?.id)
+                    // 始めた直後に取り込みが止まっていたら、録音中にしない（止まった合図はこの時点では受けていない）
+                    guard await recorder.isCapturing else { throw TsugumiError.message("取り込みがすぐに止まりました") }
                 } catch {
+                    await recorder.stop()
                     try? FileManager.default.removeItem(at: session.folder)
                     throw error
                 }
                 self.recorder = recorder
                 let since = Date()
-                state = .recording(session, since: since)
+                state = .recording(session, clock: RecordingClock(since: since))
+                pausedBySystem = false
                 lastSoundAt = since
                 warnedSilence = false
                 library.waveform.reset()
@@ -593,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     /// 録音中、1秒ごと。長く無音なら知らせる（音量そのものは levelTick が渡す）
     private func recordingTick() {
-        if recorder != nil {
+        if recorder != nil, case .recording(_, let clock) = state, !clock.isPaused {
             if !warnedSilence, Date().timeIntervalSince(lastSoundAt) > Self.silenceWarningAfter {
                 warnedSilence = true
                 notifier.notify(
@@ -612,21 +641,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         state = .stopping
         timer?.invalidate()
         stopLevelTimer()
+        pausedBySystem = false
+        notifier.removePausedNotice()
         render()
-        Task {
+        let pending = switchTask
+        stopTask = Task {
+            await pending?.value
             // 書き込みエラーは起きた時点で知らせてある（onWriteError）
             _ = await recorder.stop()
             finishRecording(session)
         }
     }
 
-    /// スリープなどで録音が勝手に止まったとき。そこまでの音声は残っているので文字起こしに回す。
-    private func recordingInterrupted() {
-        guard case .recording(let session, _) = state else { return }
-        timer?.invalidate()
+    // MARK: - 一時停止と再開
+
+    @objc private func togglePause() {
+        guard case .recording(_, let clock) = state else { return }
+        if clock.isPaused { resumeRecording() } else { pauseRecording() }
+    }
+
+    /// 前の切り替えが終わってから work を行う
+    private func enqueueSwitch(_ work: @escaping @MainActor () async -> Void) {
+        let previous = switchTask
+        switchTask = Task {
+            await previous?.value
+            await work()
+        }
+    }
+
+    private func pauseRecording() {
+        enqueueSwitch { [weak self] in
+            guard let self, case .recording(let session, var clock) = self.state, !clock.isPaused,
+                  let recorder = self.recorder else { return }
+            // 表示はすぐ止める。長さは書き終えたファイルで合わせ直す
+            clock.pause(recorded: clock.elapsed())
+            self.state = .recording(session, clock: clock)
+            self.stopLevelTimer()
+            self.library.levels.set(AudioLevels())
+            self.render()
+            let recorded = await recorder.pause()
+            self.settlePause(session, recorded: recorded)
+        }
+    }
+
+    /// 一時停止したときの経過時間を、ファイルに書けた長さに合わせる
+    private func settlePause(_ session: Session, recorded: TimeInterval) {
+        guard case .recording(let current, var clock) = state, current.folder == session.folder, clock.isPaused else { return }
+        clock.pause(recorded: recorded)
+        state = .recording(session, clock: clock)
+        library.waveform.truncate(to: recorded)
+        render()
+    }
+
+    private func resumeRecording() {
+        enqueueSwitch { [weak self] in
+            guard let self, case .recording(let session, let clock) = self.state, clock.isPaused,
+                  let recorder = self.recorder else { return }
+            self.resumeInFlight = true
+            defer { self.resumeInFlight = false }
+            let interruptionsBefore = self.interruptions
+            do {
+                try await recorder.resume(microphoneID: Microphones.selected()?.id)
+            } catch {
+                // 切り替えの列の外で出す（閉じるまで停止や終了が待たされないように）
+                Task { @MainActor in self.showAlert(title: "録音を再開できませんでした", message: error.localizedDescription) }
+                return
+            }
+            guard case .recording(let current, _) = self.state, current.folder == session.folder else { return }
+            // 始めた直後に取り込みが止まっていたら、一時停止のまま（止まったことは recordingInterrupted が受ける）
+            guard await recorder.isCapturing else {
+                if !Self.screenIsLocked { self.noticePaused() }
+                return
+            }
+            // 確かめている間に止まった合図が来ていたら、一時停止のまま
+            guard self.interruptions == interruptionsBefore else {
+                if !Self.screenIsLocked { self.noticePaused() }
+                return
+            }
+            guard case .recording(let latest, var resumed) = self.state, latest.folder == session.folder else { return }
+            resumed.resume()
+            self.state = .recording(session, clock: resumed)
+            self.pausedBySystem = false
+            self.notifier.removePausedNotice()
+            self.lastSoundAt = Date()
+            self.warnedSilence = false
+            self.startLevelTimer()
+            self.render()
+        }
+    }
+
+    /// スリープや画面のロックで、取り込みが勝手に止まったとき。そこまでの音声は書いてあり、再開すれば同じ録音に続ける
+    private func recordingInterrupted(recorded: TimeInterval) {
+        interruptions += 1
+        guard case .recording(let session, var clock) = state else { return }
+        let wasPaused = clock.isPaused
+        clock.pause(recorded: recorded)
+        state = .recording(session, clock: clock)
         stopLevelTimer()
-        finishRecording(session)
-        notifier.notify(title: "録音が中断されました", body: "そこまでの音声は保存され、文字起こしを始めています。")
+        library.levels.set(AudioLevels())
+        library.waveform.truncate(to: recorded)
+        render()
+        guard !wasPaused else { return }
+        if Self.screenIsLocked {
+            pausedBySystem = true
+        } else {
+            noticePaused()
+        }
+    }
+
+    /// 画面のロック・スリープ・ユーザーの切り替えで一時停止する。戻ってきても自動では再開しない
+    private func observeSystemPause() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        let away: [(NotificationCenter, Notification.Name)] = [
+            (workspace, NSWorkspace.willSleepNotification),
+            (workspace, NSWorkspace.sessionDidResignActiveNotification),
+            (distributed, Notification.Name("com.apple.screenIsLocked")),
+        ]
+        let back: [(NotificationCenter, Notification.Name)] = [
+            (workspace, NSWorkspace.didWakeNotification),
+            (workspace, NSWorkspace.sessionDidBecomeActiveNotification),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked")),
+        ]
+        for (center, name) in away {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let name = notification.name.rawValue
+                MainActor.assumeIsolated { self?.systemWentAway(name) }
+            }
+        }
+        for (center, name) in back {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let name = notification.name.rawValue
+                MainActor.assumeIsolated { self?.systemCameBack(name) }
+            }
+        }
+    }
+
+    private func systemWentAway(_ reason: String) {
+        guard case .recording(_, let clock) = state else { return }
+        Self.recordingLog.notice("一時停止の合図: \(reason, privacy: .public)")
+        // 再開の途中に来たものも止める（一時停止の処理は、その時の状態を見てから止める）
+        guard !clock.isPaused || resumeInFlight else { return }
+        pausedBySystem = true
+        pauseRecording()
+    }
+
+    private func systemCameBack(_ reason: String) {
+        guard pausedBySystem, case .recording(_, let clock) = state, clock.isPaused else { return }
+        // 起きてもロック画面のままなら、ロックが解けてから知らせる。
+        // ロック解除の合図そのものは、ロック状態の読み取りが追いつく前に届くことがあるので見ない
+        if reason != "com.apple.screenIsUnlocked", Self.screenIsLocked { return }
+        Self.recordingLog.notice("戻ってきた: \(reason, privacy: .public)")
+        pausedBySystem = false
+        noticePaused()
+    }
+
+    private func noticePaused() {
+        guard case .recording(let session, let clock) = state else { return }
+        notifier.notifyPaused(body: "\(Self.clock(clock.elapsed())) まで録音済み", folder: session.folder)
+    }
+
+    private static let recordingLog = Logger(subsystem: "io.github.kumabeam.tsugumi", category: "recording")
+
+    private static var screenIsLocked: Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return info["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
     private func finishRecording(_ recorded: Session) {
@@ -742,11 +921,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // MARK: - メニューバーの表示
 
     private func render() {
-        if case .idle = state { settings.isRecording = false } else { settings.isRecording = true }
-        if case .recording(_, let since) = state {
-            library.setRecording(since: since)
+        // 一時停止中はマイクを選び直せる（外れたマイクの代わりを選んでから再開できるように）
+        switch state {
+        case .idle: settings.isRecording = false
+        case .recording(_, let clock): settings.isRecording = !clock.isPaused
+        case .starting, .stopping: settings.isRecording = true
+        }
+        if case .recording(let session, let clock) = state {
+            library.setRecording(clock: clock, folder: session.folder.path)
         } else {
-            library.setRecording(since: nil)
+            library.setRecording(clock: nil, folder: nil)
         }
         // メーターは、録音中か、録音前の監視が動いている間だけ出す
         // 測り直している短い間も出したままにする（消すと録音ボタンの位置が動くため）
@@ -760,9 +944,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if !live { library.levels.set(AudioLevels()) }
         library.setTranscribing(id: pipeline.current?.folder.path, progress: pipeline.progress)
         // 録音中と文字起こし中は放置でスリープさせない。状態から毎回導いて、放し忘れを作らない
-        if case .idle = state {
+        switch state {
+        case .idle:
             sleepGuard.set(active: pipeline.current != nil, reason: "transcribing")
-        } else {
+        case .recording(_, let clock) where clock.isPaused:
+            sleepGuard.set(active: pipeline.current != nil, reason: "transcribing")
+        default:
             sleepGuard.set(active: true, reason: "recording")
         }
         var queued = Set(pipeline.waiting.map(\.folder.path))
@@ -779,9 +966,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var title = ""
 
         switch state {
-        case .recording(_, let since):
-            image = MenuBarIcon.image(tint: .systemRed)
-            title = " " + Self.clock(Date().timeIntervalSince(since))
+        case .recording(_, let clock):
+            if !clock.isPaused { image = MenuBarIcon.image(tint: .systemRed) }
+            title = " " + Self.clock(clock.elapsed())
         case .starting, .stopping:
             break
         case .idle:
@@ -812,8 +999,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
 
         switch state {
-        case .recording(_, let since):
-            add("録音中 \(Self.clock(Date().timeIntervalSince(since)))", nil)
+        case .recording(_, let clock):
+            if clock.isPaused {
+                add("一時停止中 \(Self.clock(clock.elapsed()))", nil)
+                add("録音を再開", #selector(togglePause))
+            } else {
+                add("録音中 \(Self.clock(clock.elapsed()))", nil)
+                add("録音を一時停止", #selector(togglePause))
+            }
             add("録音を停止", #selector(toggleRecording), key: "r")
         case .starting:
             add("録音を準備中…", nil)

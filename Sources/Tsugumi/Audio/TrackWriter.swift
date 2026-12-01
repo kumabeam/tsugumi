@@ -9,6 +9,8 @@ final class TrackWriter {
     private var sourceFormat: AVAudioFormat?
     /// このトラックの時刻のずれ補正（秒）。最初のバッファで決める。
     private var bias: Double?
+    /// 今の区切りがファイルの何フレーム目から始まるか。一時停止から再開すると、そこまでの長さになる
+    private var segmentStart = 0
     private let gapTolerance = Wav.recordingRate / 10
     /// 前回 takePeak() してから届いた音の最大振幅（0〜1）。録音中の音量表示用
     private let peak = Locked<Float>(0)
@@ -22,9 +24,15 @@ final class TrackWriter {
         wav = try WavWriter(url: url, sampleRate: Wav.recordingRate)
     }
 
+    /// 一時停止から再開するとき。新しい区切りの音を、ファイルの frame の位置から並べる
+    func beginSegment(at frame: Int) {
+        segmentStart = frame
+        bias = nil
+    }
+
     /// - Parameters:
-    ///   - origin: 録音全体の開始時刻。2トラックを同じ時間軸に並べるための基準。
-    ///   - elapsed: 録音開始からの実時間（秒）。時刻が信用できないときの代わりに使う。
+    ///   - origin: 今の区切り（録音の開始か再開）の開始時刻。2トラックを同じ時間軸に並べるための基準。
+    ///   - elapsed: 区切りの開始からの実時間（秒）。時刻が信用できないときの代わりに使う。
     ///   - muted: 音の代わりに無音を書く（ミュート中）。時間軸はそのまま進む
     func append(_ sampleBuffer: CMSampleBuffer, origin: CMTime, elapsed: Double, muted: Bool = false) throws {
         guard let input = try Self.pcmBuffer(from: sampleBuffer) else { return }
@@ -37,7 +45,7 @@ final class TrackWriter {
             }
             offset += bias ?? 0
             // 音が届かなかった区間は無音で埋めて、時間軸を保つ
-            let expected = Int((offset * Double(Wav.recordingRate)).rounded())
+            let expected = segmentStart + Int((offset * Double(Wav.recordingRate)).rounded())
             let gap = expected - wav.frames
             if gap > gapTolerance { try wav.appendSilence(frames: gap) }
         }

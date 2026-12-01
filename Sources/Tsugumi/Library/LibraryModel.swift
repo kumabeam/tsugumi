@@ -51,6 +51,8 @@ final class LibraryModel: ObservableObject {
         var transcribe: (Session) -> Void = { _ in }
         /// マイクのミュートを切り替える
         var toggleMute: () -> Void = {}
+        /// 録音の一時停止と再開
+        var togglePause: () -> Void = {}
     }
 
     @Published private(set) var items: [Item] = [] {
@@ -85,7 +87,10 @@ final class LibraryModel: ObservableObject {
     }
     /// 選んでいる録音の文字起こしで、検索語を含む行。search と lines が変わったときだけ数え直す
     @Published private(set) var matches: [Int] = []
-    @Published private(set) var recordingSince: Date?
+    /// このアプリで録音中（一時停止中も含む）なら、その経過時間
+    @Published private(set) var recordingClock: RecordingClock?
+    /// このアプリで録音中の録音（一覧の id）
+    @Published private(set) var recordingID: String?
     /// 録音中の音量（1秒おきに更新）。毎秒ウィンドウ全体を描き直さないよう、別のオブジェクトにしてある
     let levels = LevelsModel()
     let waveform = WaveformModel()
@@ -235,8 +240,9 @@ final class LibraryModel: ObservableObject {
 
     // MARK: - アプリ本体からの状態
 
-    func setRecording(since: Date?) {
-        if recordingSince != since { recordingSince = since }
+    func setRecording(clock: RecordingClock?, folder: String?) {
+        if recordingClock != clock { recordingClock = clock }
+        if recordingID != folder { recordingID = folder }
     }
 
     func setMuted(_ muted: Bool) {
@@ -344,6 +350,13 @@ final class WaveformModel: ObservableObject {
     private static let maxFill = 10
 
     func reset() { peaks = [] }
+
+    /// 録れている長さより先の枡を捨てる（止まってから気づいたとき、その間に刻んだ分）
+    func truncate(to seconds: TimeInterval) {
+        let count = max(0, Int((seconds / Self.interval).rounded(.up)))
+        if peaks.count > count { peaks.removeLast(peaks.count - count) }
+    }
+
     func replace(_ peaks: [AudioLevels]) { self.peaks = peaks }
 }
 

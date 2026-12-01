@@ -242,6 +242,12 @@ final class WavWriter {
         framesAtLastPatch = frames
     }
 
+    /// ヘッダーを今の長さに直して、ディスクまで書き出す
+    func flush() throws {
+        try patchHeader()
+        try handle.synchronize()
+    }
+
     func close() throws {
         try patchHeader()
         try handle.synchronize()

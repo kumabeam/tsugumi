@@ -225,3 +225,38 @@ struct RecordButton: View {
         .onHover { hovering = $0 }
     }
 }
+
+/// 録音の一時停止と再開。録音ボタンと同じ輪に、一時停止か再生の記号を入れる
+struct PauseButton: View {
+    let paused: Bool
+    let size: CGFloat
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .strokeBorder(.secondary.opacity(0.6), lineWidth: 2)
+                    .frame(width: size, height: size)
+                Group {
+                    if paused {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: size * 0.36, weight: .semibold))
+                    } else {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: size * 0.36, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.primary)
+                .scaleEffect(hovering && !reduceMotion ? 1.1 : 1)
+                .animation(reduceMotion ? nil : .spring(duration: 0.2), value: hovering)
+            }
+        }
+        .buttonStyle(.plain)
+        .contentShape(Circle())
+        .onHover { hovering = $0 }
+        .accessibilityLabel(paused ? "再開" : "一時停止")
+    }
+}

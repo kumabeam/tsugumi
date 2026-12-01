@@ -39,7 +39,10 @@ enum Snapshot {
         model.reload()
         if model.items.indices.contains(index) { model.selection = model.items[index].id }
         if arguments.contains("--recording") {
-            model.setRecording(since: Date().addingTimeInterval(-754))
+            var clock = RecordingClock(since: Date().addingTimeInterval(-754))
+            // --paused: 一時停止中として写す
+            if arguments.contains("--paused") { clock.pause(recorded: 754) }
+            model.setRecording(clock: clock, folder: model.selection)
             // 会話らしい波形。決まった並びにして、写すたびに同じ絵になるようにする
             var seed: UInt32 = 7
             func next() -> Float {
