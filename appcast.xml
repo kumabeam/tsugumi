@@ -3,14 +3,14 @@
     <channel>
         <title>Tsugumi</title>
         <item>
-            <title>0.3.0</title>
-            <pubDate>Tue, 17 Nov 2026 23:17:05 +0900</pubDate>
+            <title>0.4.0</title>
+            <pubDate>Tue, 01 Dec 2026 16:42:59 +0900</pubDate>
             <link>https://github.com/kumabeam/tsugumi/releases</link>
-            <sparkle:version>8</sparkle:version>
-            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/kumabeam/tsugumi/releases/download/v0.3.0/Tsugumi-0.3.0.zip" length="5169672" type="application/octet-stream" sparkle:edSignature="z/yVABwB+/IJJUHw378UpRsKWY7ZRVhQ8/GPTbRtnQ1XZqSfdNlhIb9ycXU8PQYU4CeiwW9TV1F2OkbqRMACBw=="/>
+            <enclosure url="https://github.com/kumabeam/tsugumi/releases/download/v0.4.0/Tsugumi-0.4.0.zip" length="5215391" type="application/octet-stream" sparkle:edSignature="Pe5S6On+Lql7OssSrNzwK5BG9DlLf9cS1AfOEegmR9SLLhMkqxo/eN3h4ZXy8TD9+NM7rpwG7L6IpVDcsqC1Bw=="/>
         </item>
     </channel>
 </rss>
