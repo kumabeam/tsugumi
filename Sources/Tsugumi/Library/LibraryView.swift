@@ -78,9 +78,18 @@ private struct Sidebar: View {
                         rename: { model.rename(item, to: $0) },
                         endEditing: { editingID = nil }
                     )
+                    // 選択の色は主色で塗る。List が塗る Mac のアクセントカラーは PlainSelection が消す
+                    .environment(\.backgroundProminence, .standard)
+                    .listRowBackground(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Theme.accent.opacity(model.selection == item.id ? 0.22 : 0))
+                            .padding(.horizontal, 6)
+                    )
                 }
                 .listStyle(.sidebar)
-                // 右クリックとダブルクリック。行の中に onTapGesture を置くと1クリックの選択を邪魔するので、List に付ける
+                .background(PlainSelection())
+                // 右クリックとダブルクリック。行の中に onTapGesture を置くと、ダブルクリックでないと分かるまで
+                // 1クリックの選択が待たされるので、List に付ける
                 .contextMenu(forSelectionType: String.self) { ids in
                     if let item = model.items.first(where: { $0.id == ids.first }) {
                         if model.isPending(item) {
@@ -151,6 +160,45 @@ private struct Sidebar: View {
         .glassCapsule()
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+}
+
+/// List が選んだ行に塗る色（Mac のアクセントカラー）を消す。選択そのものは List に任せたまま、色だけ自前で塗るため。
+/// アプリのアクセントカラーはアセットカタログでしか決められず、Command Line Tools だけでは作れない
+private struct PlainSelection: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.apply() }
+
+    final class Probe: NSView {
+        private weak var table: NSTableView?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // 表がまだ作られていないことがあるので、次の回にも見る
+            DispatchQueue.main.async { [weak self] in self?.apply() }
+        }
+
+        func apply() {
+            if table == nil { table = nearestTable() }
+            if let table, table.selectionHighlightStyle != .none { table.selectionHighlightStyle = .none }
+        }
+
+        private func nearestTable() -> NSTableView? {
+            var ancestor = superview
+            while let view = ancestor {
+                if let table = Self.table(in: view) { return table }
+                ancestor = view.superview
+            }
+            return nil
+        }
+
+        private static func table(in view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            for child in view.subviews {
+                if let found = table(in: child) { return found }
+            }
+            return nil
+        }
     }
 }
 
