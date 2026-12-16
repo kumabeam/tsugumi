@@ -19,7 +19,9 @@ enum Snapshot {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         // オフスクリーンの描画では Liquid Glass の層が写らないので、macOS 25 以前の見た目で描く
-        Theme.usesLiquidGlass = false
+        // --onscreen: show the real window and capture it from the screen, glass included (needs the screen recording permission)
+        let onscreen = arguments.contains("--onscreen")
+        Theme.usesLiquidGlass = onscreen
         // 指定が無ければライトで写す（写す人の Mac の設定に左右されないように）
         application.appearance = NSAppearance(named: arguments.contains("--dark") ? .darkAqua : .aqua)
 
@@ -103,7 +105,26 @@ enum Snapshot {
         }
         window.setContentSize(size)
         window.setFrameOrigin(NSPoint(x: -4000, y: -4000))
+        if onscreen { window.center() }
         window.orderFrontRegardless()
+        if onscreen {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                MainActor.assumeIsolated {
+                    let capture = Process()
+                    capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+                    capture.arguments = ["-x", "-l", String(window.windowNumber), output.path]
+                    try? capture.run()
+                    capture.waitUntilExit()
+                    if capture.terminationStatus == 0 { exit(0) }
+                    // No permission to capture: leave the window up so it can be captured by hand, until it is closed
+                    NotificationCenter.default.addObserver(
+                        forName: NSWindow.willCloseNotification, object: window, queue: .main
+                    ) { _ in exit(1) }
+                }
+            }
+            application.run()
+            exit(0)
+        }
 
         // 描画が落ち着くのを待ってから写す
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
