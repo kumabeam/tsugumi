@@ -56,6 +56,15 @@ macOS 15 以上の Apple Silicon Mac。
 
 「相手／自分」は Mac から出た音とマイクのどちらが大きいかで決めている。Mac のマイクだけで録った対面の打ち合わせや、取り込んだファイルには付かない。
 
+## 議事録にする、別の場所に置く
+
+文字起こしはすべて `~/Documents/Tsugumi/` に残る。案件のフォルダに置きたい、議事録にまとめたい、というときは、ファイルを読み書きできる AI（Claude Code など）にこのフォルダを渡して頼む。
+
+```
+Documents/Tsugumi の最新の文字起こしを clients/xxx に置いて
+Documents/Tsugumi の最新を議事録にして、clients/xxx に置いて
+```
+
 ## 開発
 
 ビルド、署名、構成、動作確認のコマンドは [docs/development.md](docs/development.md)。
