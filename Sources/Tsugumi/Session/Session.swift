@@ -40,7 +40,7 @@ struct Session {
 
     var transcriptURL: URL { folder.appendingPathComponent(Self.transcriptFile) }
 
-    /// 聞き返しに使う音声。録音なら audio.m4a、取り込みなら元のファイル。
+    /// Audio for playback: audio.m4a, or the original file of an import while its copy has not been made yet.
     var audioURL: URL? {
         let recorded = folder.appendingPathComponent(Self.audioFile)
         if FileManager.default.fileExists(atPath: recorded.path) { return recorded }

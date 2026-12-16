@@ -60,7 +60,7 @@ enum AudioImporter {
         }
     }
 
-    private static func ffmpegURL() -> URL? {
+    static func ffmpegURL() -> URL? {
         ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
             .map { URL(fileURLWithPath: $0) }

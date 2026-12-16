@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// 終了時に処理中・順番待ちだった録音。次回起動時にそこだけ再開する
     private static let queuedKey = "queuedFolders"
     private var savedQueue: Set<String> = []
+    /// Folders of files imported while recording. Their transcription starts once the recording has ended
+    private var heldImports: [String] = []
 
     private let store = SessionStore()
     private let pipeline = Pipeline()
@@ -107,7 +109,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             toggleRecording: { [weak self] in self?.toggleRecording() },
             retry: { [weak self] session in self?.retry(session) },
             importFiles: { [weak self] urls in self?.importFiles(urls) },
-            willDelete: { [weak self] session in self?.pipeline.discard(folder: session.folder) },
+            willDelete: { [weak self] session in
+                self?.heldImports.removeAll { $0 == session.folder.path }
+                self?.pipeline.discard(folder: session.folder)
+            },
             cancelTranscription: { [weak self] session in self?.pipeline.cancel(folder: session.folder) },
             chooseFiles: { [weak self] in self?.chooseFiles() },
             selectMicrophone: { [weak self] id in
@@ -515,6 +520,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 pipeline.makeListeningCopy(for: session)
             }
         }
+        // Imports from before copies were kept: make one while the original is still there
+        for session in store.sessions(with: [.done, .failed, .cancelled])
+        where session.meta.source == .imported && Wav.fileSize(session.folder.appendingPathComponent(Session.audioFile)) == 0 {
+            pipeline.makeListeningCopy(for: session)
+        }
         if crashed {
             notifier.notify(
                 title: "前回の録音が途中で終わっていました",
@@ -845,6 +855,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func importFiles(_ urls: [URL]) {
         var rejected: [String] = []
+        var imported: [Session] = []
+        // Transcribing next to a live capture competes with it for the CPU, so imports wait for the recording to end
+        var isIdle = false
+        if case .idle = state { isIdle = true }
         for url in urls {
             guard AudioImporter.supportedExtensions.contains(url.pathExtension.lowercased()) else {
                 rejected.append(url.lastPathComponent)
@@ -854,14 +868,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let created = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()
             do {
                 let session = try store.create(source: .imported, startedAt: created, originalFile: url)
-                if autoTranscribe { pipeline.enqueue(session) }
+                imported.append(session)
+                if isIdle {
+                    pipeline.enqueue(session)
+                } else {
+                    heldImports.append(session.folder.path)
+                    // The copy is cheap to make, and with it the original can be removed before the recording ends
+                    pipeline.makeListeningCopy(for: session)
+                }
             } catch {
                 showAlert(title: "取り込めませんでした", message: error.localizedDescription)
             }
         }
         library.reload()
+        // Show the progress of what was just handed over. While recording, the recording screen stays in front
+        if isIdle, !library.player.isPlaying, let first = imported.first { library.selection = first.folder.path }
+        render()
         if !rejected.isEmpty {
             showAlert(title: "対応していない形式です", message: rejected.joined(separator: "\n"))
+        }
+    }
+
+    private func releaseHeldImports() {
+        let held = heldImports
+        heldImports = []
+        for path in held {
+            guard let session = Session.load(folder: URL(fileURLWithPath: path)), session.meta.source == .imported,
+                  session.meta.status == .recorded, !pipeline.isQueued(folder: session.folder) else { continue }
+            pipeline.enqueue(session)
         }
     }
 
@@ -877,6 +911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             library.reload()
             return session
         }
+        if let index = heldImports.firstIndex(of: session.folder.path) { heldImports[index] = moved.folder.path }
         library.reload(selecting: library.selection == session.folder.path ? moved.folder.path : nil)
         return moved
     }
@@ -921,6 +956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // MARK: - メニューバーの表示
 
     private func render() {
+        if case .idle = state, !heldImports.isEmpty { releaseHeldImports() }
         // 一時停止中はマイクを選び直せる（外れたマイクの代わりを選んでから再開できるように）
         switch state {
         case .idle: settings.isRecording = false
@@ -955,10 +991,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var queued = Set(pipeline.waiting.map(\.folder.path))
         if let current = pipeline.current { queued.insert(current.folder.path) }
         library.setQueued(queued)
-        library.setBusy(queued.union(pipeline.preparingFolders))
-        if queued != savedQueue {
-            savedQueue = queued
-            UserDefaults.standard.set(Array(queued).sorted(), forKey: Self.queuedKey)
+        // A held import counts as in use: renaming its folder now would lose track of it
+        library.setBusy(queued.union(pipeline.preparingFolders).union(heldImports))
+        // Held imports are remembered too, so quitting mid-recording does not drop the request
+        let remembered = queued.union(heldImports)
+        if remembered != savedQueue {
+            savedQueue = remembered
+            UserDefaults.standard.set(Array(remembered).sorted(), forKey: Self.queuedKey)
         }
 
         guard let button = statusItem.button else { return }

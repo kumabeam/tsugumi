@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// 録音や取り込みファイルを、順番に文字起こししていく。
@@ -19,6 +20,8 @@ final class Pipeline {
     private var skipping = false
     /// フォルダごとの、先に作っている聞き返し用の音声。文字起こしはこれが終わるのを待つ
     private var listeningTasks: [String: Task<Void, Never>] = [:]
+    /// The latest copy being made for an import. They run one at a time, so a launch with many old imports stays light
+    private var importCopies: Task<Void, Never>?
     private let transcriber = Transcriber()
 
     /// これより小さい最大振幅しかないトラックは「音が入っていない」とみなす
@@ -165,7 +168,10 @@ final class Pipeline {
         if skipping { throw CancellationError() }
         let forListening = session
         await Task.detached(priority: .utility) {
-            Self.makeListeningCopy(tracks: prepared.tracks, session: forListening)
+            switch source {
+            case .recording: Self.makeListeningCopy(tracks: prepared.tracks, session: forListening)
+            case .imported: await Self.makeImportListeningCopy(session: forListening, fallback: prepared.wav)
+            }
         }.value
         onChange?()
 
@@ -222,12 +228,19 @@ final class Pipeline {
     /// 文字起こしを待たずに、聞き返し用の音声（audio.m4a）だけ先に作る。
     /// 録音が終わった直後に呼ぶ。文字起こしを後回しにしていても再生できるようにするため
     func makeListeningCopy(for session: Session) {
-        guard session.meta.source == .recording else { return }
         let key = session.folder.path
         guard listeningTasks[key] == nil else { return }
-        listeningTasks[key] = Task.detached(priority: .utility) {
-            if let tracks = try? Self.activeTracks(in: session.folder), !tracks.isEmpty {
-                Self.makeListeningCopy(tracks: tracks, session: session)
+        let source = session.meta.source
+        let previous = source == .imported ? importCopies : nil
+        let task = Task.detached(priority: .utility) {
+            switch source {
+            case .recording:
+                if let tracks = try? Self.activeTracks(in: session.folder), !tracks.isEmpty {
+                    Self.makeListeningCopy(tracks: tracks, session: session)
+                }
+            case .imported:
+                await previous?.value
+                await Self.makeImportListeningCopy(session: session, fallback: nil)
             }
             await MainActor.run { [weak self] in
                 self?.listeningTasks[key] = nil
@@ -235,6 +248,10 @@ final class Pipeline {
                 self?.onPrepared?(session)
             }
         }
+        listeningTasks[key] = task
+        if source == .imported { importCopies = task }
+        // The folder is in use from now on; let the list know before the copy is done
+        onChange?()
     }
 
     /// 録音したトラックのうち、音が入っていたもの
@@ -293,20 +310,92 @@ final class Pipeline {
 
     private nonisolated static func prepareImport(original: String?, in folder: URL) async throws -> Prepared {
         guard let original else { throw TsugumiError.message("取り込み元のファイルがわかりません") }
-        let source = URL(fileURLWithPath: original)
-        guard FileManager.default.fileExists(atPath: source.path) else {
-            throw TsugumiError.message("取り込み元のファイルが見つかりません: \(source.lastPathComponent)")
+        var source = URL(fileURLWithPath: original)
+        let name = source.lastPathComponent
+        if !FileManager.default.fileExists(atPath: source.path) {
+            // The original was moved or deleted: transcribe again from the copy kept in the folder
+            source = folder.appendingPathComponent(Session.audioFile)
+            guard Wav.fileSize(source) > 0 else {
+                throw TsugumiError.message("取り込み元のファイルが見つかりません: \(name)")
+            }
         }
         let wav = folder.appendingPathComponent("import.wav")
         try? FileManager.default.removeItem(at: wav)
         try await AudioImporter.convert(source, to: wav)
         return Prepared(
             wav: wav, diarize: false, duration: Double(Wav.monoFrames(wav)) / Double(Wav.whisperRate),
-            sourceNote: "ファイル取り込み（\(source.lastPathComponent)）"
+            sourceNote: "ファイル取り込み（\(name)）"
         )
     }
 
-    /// 録音を聞き返し用の m4a（audio.m4a）にする。取り込みは元のファイルを再生するので何もしない。
+    /// Keeps a listening copy (audio.m4a) of an imported file, so playback survives the original being moved or deleted.
+    /// - Parameter fallback: the 16 kHz audio made for whisper, used when the original cannot be converted any other way
+    private nonisolated static func makeImportListeningCopy(session: Session, fallback: URL?) async {
+        let folder = session.folder
+        let statuses: Set<Session.Status> = [.recorded, .done, .failed, .cancelled]
+        guard isSameRecording(session, allowing: statuses), let path = session.meta.originalFile else { return }
+        let files = FileManager.default
+        let audio = folder.appendingPathComponent(Session.audioFile)
+        let original = URL(fileURLWithPath: path)
+        guard Wav.fileSize(audio) == 0, files.fileExists(atPath: original.path) else { return }
+
+        // A new name for every attempt: a file left over from a failed converter must not block the next one
+        var attempts: [URL] = []
+        defer { attempts.forEach { try? files.removeItem(at: $0) } }
+        func attempt() -> URL {
+            let url = folder.appendingPathComponent("audio-\(UUID().uuidString).tmp.m4a")
+            attempts.append(url)
+            return url
+        }
+        func run(_ tool: String, _ arguments: [String]) -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                return false
+            }
+            return process.terminationStatus == 0
+        }
+        func encode(_ source: URL, to output: URL) -> Bool {
+            run("/usr/bin/afconvert", ["-f", "m4af", "-d", "aac", "-b", "80000", source.path, output.path])
+        }
+        func export(to output: URL) async -> Bool {
+            let asset = AVURLAsset(url: original)
+            guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return false }
+            return (try? await session.export(to: output, as: .m4a)) != nil
+        }
+        func ffmpeg(to output: URL) -> Bool {
+            guard let tool = AudioImporter.ffmpegURL() else { return false }
+            return run(tool.path, ["-y", "-loglevel", "error", "-i", original.path, "-vn", "-c:a", "aac", "-b:a", "96k", output.path])
+        }
+
+        // Plain audio first, then video containers, then formats macOS cannot read, then the low-rate audio
+        var made: URL?
+        var output = attempt()
+        if encode(original, to: output), Wav.fileSize(output) > 0 { made = output }
+        if made == nil {
+            output = attempt()
+            if await export(to: output), Wav.fileSize(output) > 0 { made = output }
+        }
+        if made == nil {
+            output = attempt()
+            if ffmpeg(to: output), Wav.fileSize(output) > 0 { made = output }
+        }
+        if made == nil, let fallback {
+            output = attempt()
+            if encode(fallback, to: output), Wav.fileSize(output) > 0 { made = output }
+        }
+        // The folder may have been deleted or reused while converting
+        guard let made, isSameRecording(session, allowing: statuses), Wav.fileSize(audio) == 0 else { return }
+        try? files.moveItem(at: made, to: audio)
+    }
+
+    /// 録音を聞き返し用の m4a（audio.m4a）にする。
     /// - Parameter tracks: 音が入っていたトラック（1本か2本）
     private nonisolated static func makeListeningCopy(tracks: [URL], session: Session) {
         guard session.meta.source == .recording else { return }
